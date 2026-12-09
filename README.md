@@ -6,6 +6,8 @@
 > **部署目标**: DashGo D1 实物机器人 + Jetson Nano
 > **状态**: ✅ 训练环境已就绪，v3.1网络架构（梯度爆炸修复）已部署
 
+> **同平台对比基线**：原独立的 `dashgo-navrl`、`dashgo-neupan`、`dashgo-sea-nav` 三个适配仓已无损整合至本仓 [`baselines/`](baselines/README.md)（完整保留原始提交历史与各自协议边界，主项目路径保持不变）。
+
 ---
 
 ## 📋 目录
