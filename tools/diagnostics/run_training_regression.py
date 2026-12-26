@@ -323,6 +323,9 @@ def export_and_stage(
         dry_run=dry_run,
         extra_env=extra_env,
     )
+    if export_result["returncode"] != 0:
+        # 路径可能留有之前的候选制品，导出失败时不得将其当成本次产物。
+        return {"export": export_result, "stage": None, "stage_payload": None, "export_dir": str(export_root)}
     model_path = export_root / "policy_torchscript.pt"
     manifest_path = export_root / "policy_torchscript.manifest.json"
     stage_log = run_root / "metrics" / f"stage_seed{seed}.log"

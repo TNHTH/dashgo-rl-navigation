@@ -48,6 +48,7 @@ from dashgo_rl.project_paths import (
     TRAIN_SUCCESS_ROOT,
 )
 from dashgo_rl.training_config import resolve_num_envs
+from dashgo_rl.deployment.contracts import checkpoint_infos_with_contract, resume_contract_matches
 
 # ===============================================================================
 # [架构师V3.1补丁] 强力注入 Isaac Lab 源码路径（抢占优先级）
@@ -497,6 +498,8 @@ def main():
         run_meta_path = run_layout.run_root / "run_meta.json"
         log_dir = str(run_layout.tensorboard_dir)
 
+        if args_cli.checkpoint is not None and not args_cli.checkpoint.strip():
+            raise ValueError("--checkpoint 不能为空")
         explicit_checkpoint = resolve_path_candidate(script_dir, args_cli.checkpoint)
         search_roots = [
             str(run_layout.generation_root),
@@ -505,7 +508,7 @@ def main():
             str(TRAIN_LOGS_ROOT),
         ]
         resume_path = explicit_checkpoint
-        if explicit_checkpoint and not os.path.exists(explicit_checkpoint):
+        if explicit_checkpoint and not os.path.isfile(explicit_checkpoint):
             raise FileNotFoundError(f"指定的 checkpoint 不存在: {explicit_checkpoint}")
         if resume_path is None and args_cli.resume:
             resume_path = find_best_checkpoint(search_roots)
@@ -605,11 +608,12 @@ def main():
 
         runner = OnPolicyRunner(env, copy.deepcopy(agent_cfg), log_dir=log_dir, device=device)
         original_save = runner.save
+        known_source = resume_path is None
 
         def save_to_autopilot(path: str, infos=None):
             checkpoint_name = os.path.basename(path)
             checkpoint_path = run_layout.checkpoints_dir / checkpoint_name
-            original_save(str(checkpoint_path), infos=infos)
+            original_save(str(checkpoint_path), infos=checkpoint_infos_with_contract(infos, known_source=known_source))
             curriculum_payload = collect_curriculum_state(env)
             if curriculum_payload is not None:
                 curriculum_payload["checkpoint_path"] = str(checkpoint_path)
@@ -619,9 +623,12 @@ def main():
         runner.save = save_to_autopilot  # type: ignore[method-assign]
 
         # 8. 从checkpoint恢复（如果指定）
-        if resume_path and os.path.exists(resume_path):
+        if resume_path:
             print(f"[INFO] >>> 正在加载断点: {resume_path}")
-            runner.load(resume_path)
+            restored_infos = runner.load(resume_path)
+            known_source = resume_contract_matches(restored_infos)
+            if not known_source:
+                print("[WARN] 恢复的 checkpoint 缺少匹配的观测合同，续训模型仅限 staging")
             curriculum_sidecar = curriculum_state_sidecar_path(resume_path)
             restored_curriculum = apply_curriculum_state(env, read_json(curriculum_sidecar))
             run_metadata["resume_curriculum_state"] = str(curriculum_sidecar) if restored_curriculum else None
@@ -645,6 +652,7 @@ def main():
         print(f"[INFO] 最大迭代次数: {agent_cfg.get('max_iterations', 'N/A')}")
         print("-" * 60)
 
+        run_metadata["checkpoint_io_contract_known"] = known_source
         run_metadata["status"] = "running"
         run_metadata["started_at"] = datetime.now().isoformat(timespec="seconds")
         write_run_metadata(run_meta_path, run_metadata)
@@ -687,6 +695,7 @@ def main():
             run_metadata["failed_at"] = datetime.now().isoformat(timespec="seconds")
             run_metadata["error"] = str(e)
             write_run_metadata(run_meta_path, run_metadata)
+        raise
     finally:
         # 10. 关闭仿真器
         simulation_app.close()

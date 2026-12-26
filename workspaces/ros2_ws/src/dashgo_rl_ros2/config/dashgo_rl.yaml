@@ -3,6 +3,9 @@ geo_nav_node:
     use_sim_time: false
     model_path: ""
     control_rate: 20.0
+    # 30 Hz 雷达、10 Hz 里程计下的初始值。实机启用前按采集延迟和制动距离复核。
+    scan_timeout_sec: 0.20
+    odom_timeout_sec: 0.30
     max_lin_vel: 0.3
     max_ang_vel: 1.0
     max_lin_acc: 1.0

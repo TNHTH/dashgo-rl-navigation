@@ -19,22 +19,29 @@ class ObservationBuffer:
         history_len: int = 3,
         obs_dim: int = 82,
         term_slices: Sequence[slice] | None = None,
+        *, repeat_first: bool = False,
     ) -> None:
         self.history_len = history_len
         self.obs_dim = obs_dim
         self.term_slices = tuple(term_slices) if term_slices else None
+        self.repeat_first = repeat_first
         self.buffer = deque(maxlen=history_len)
         self.reset()
 
     def reset(self) -> None:
         self.buffer.clear()
+        self._first = True
         for _ in range(self.history_len):
             self.buffer.append(np.zeros(self.obs_dim, dtype=np.float32))
 
     def update(self, current_obs: np.ndarray) -> None:
-        if current_obs.shape[0] != self.obs_dim:
-            raise ValueError(f"观测维度错误: 期望 {self.obs_dim}, 实际 {current_obs.shape[0]}")
-        self.buffer.append(current_obs.astype(np.float32, copy=False))
+        if current_obs.shape != (self.obs_dim,):
+            raise ValueError(f"观测维度错误: 期望 {(self.obs_dim,)}, 实际 {current_obs.shape}")
+        # Isaac Lab 的 CircularBuffer 在重置后以第一帧填满全部槽位。
+        frame = current_obs.astype(np.float32, copy=True)
+        for _ in range(self.history_len if self._first and self.repeat_first else 1):
+            self.buffer.append(frame)
+        self._first = False
 
     def stacked(self) -> np.ndarray:
         if not self.term_slices:

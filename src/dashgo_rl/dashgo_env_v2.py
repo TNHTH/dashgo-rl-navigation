@@ -28,15 +28,18 @@ from .dashgo_assets import DASHGO_D1_CFG
 from .dashgo_config import DashGoROSParams  # 新增: 导入ROS参数配置类
 from .control.differential_drive import DifferentialDriveLimits, project_cmd_vel_to_feasible_set
 
-def _get_env_float(name: str, default: float) -> float:
-    """读取环境变量浮点配置，解析失败时回退默认值。"""
-    raw = os.environ.get(name, "").strip()
-    if not raw:
-        return default
-    try:
-        return float(raw)
-    except ValueError:
-        return default
+from .deployment.contracts import DashGoObservationContract
+from .envs.pooling import min_pool_resample_torch as _min_pool_resample_torch
+from .envs.reward_terms import (
+    CONTROL_DECIMATION,
+    EPISODE_LENGTH_S,
+    PHYSICS_DT,
+    REWARD_CONFIG,
+    REWARD_WEIGHTS,
+    collision_indicator,
+    get_env_float,
+    reached_goal,
+)
 
 # =============================================================================
 # 训练/运动参数常量
@@ -93,44 +96,11 @@ TRAINING_CONTRACT = {
     "allow_reverse_targets": os.environ.get("DASHGO_ALLOW_REVERSE_TARGETS", "0") == "1",
 }
 
-# 奖励函数参数（权重和阈值）
-# [Geo-Distill V3.0] 基于博弈论的参数设计
-REWARD_CONFIG = {
-    "terminal_reward": 80.0,
-    "goal_reward_threshold": 0.25,
-    "goal_termination_threshold": 0.25,
-    "goal_stop_velocity": 0.08,
-    "progress_weight": 1.0,
-    "target_speed": 0.22,
-    "facing_threshold": 0.75,
-    "high_speed_threshold": 0.18,
-    "high_speed_reward": 0.1,
-    "safe_distance": 0.35,
-    "obstacle_penalty_threshold": 0.60,
-    "collision_decay": 4.0,
-    "facing_reward_scale": 0.3,
-    "facing_angle_scale": 0.7,
-    "alive_penalty": 1.0,
-    "reward_clip_min": -20.0,
-    "reward_clip_max": 120.0,
-    "reverse_escape_term_weight": _get_env_float("DASHGO_REVERSE_ESCAPE_WEIGHT", 0.0),
-    "reverse_escape_front_blocked": _get_env_float("DASHGO_REVERSE_ESCAPE_FRONT_BLOCKED", 0.55),
-    "reverse_escape_rear_clear": _get_env_float("DASHGO_REVERSE_ESCAPE_REAR_CLEAR", 0.80),
-    "reverse_escape_progress_threshold": _get_env_float("DASHGO_REVERSE_ESCAPE_PROGRESS_THRESHOLD", 0.02),
-    "reverse_escape_ang_penalty": _get_env_float("DASHGO_REVERSE_ESCAPE_ANG_PENALTY", 0.10),
-    "progress_stall_term_weight": _get_env_float("DASHGO_PROGRESS_STALL_WEIGHT", 3.5),
-    "orbit_term_weight": _get_env_float("DASHGO_ORBIT_WEIGHT", 3.0),
-    "orbit_activation_distance": _get_env_float("DASHGO_ORBIT_ACTIVATION_DISTANCE", 0.75),
-    "orbit_min_progress": _get_env_float("DASHGO_ORBIT_MIN_PROGRESS", 0.01),
-    "orbit_min_angular_speed": _get_env_float("DASHGO_ORBIT_MIN_ANGULAR_SPEED", 0.35),
-    "orbit_max_forward_speed": _get_env_float("DASHGO_ORBIT_MAX_FORWARD_SPEED", 0.18),
-    "orbit_trigger_steps": _get_env_float("DASHGO_ORBIT_TRIGGER_STEPS", 10.0),
-}
-
 # 观测处理参数
+POLICY_IO = DashGoObservationContract()
 OBSERVATION_CONFIG = {
-    "max_distance": 8.0,   # 最大距离截断 (m，防止数值溢出)
-    "waypoint_distance": 1.0,
+    "max_distance": POLICY_IO.goal_obs_max_dist,   # 最大距离截断 (m，防止数值溢出)
+    "waypoint_distance": POLICY_IO.waypoint_obs_max_dist,
     "epsilon": 1e-6,       # 数值稳定性epsilon（防止除零）
     "lookahead_min_forward": 0.6,
     "lookahead_max_forward": 1.2,
@@ -155,7 +125,7 @@ DYNAMIC_OBSTACLE_PROFILE_NAMES = ("crossing", "head_on", "stop_go")
 DYNAMIC_OBSTACLE_INTERVAL_S = 0.10
 RECOVERY_SCENARIO_CONFIG = {
     "enabled": USE_AUTOPILOT_GEN2_DYNAMIC,
-    "probability": _get_env_float("DASHGO_RECOVERY_SCENARIO_PROBABILITY", 0.0),
+    "probability": get_env_float("DASHGO_RECOVERY_SCENARIO_PROBABILITY", 0.0),
     "goal_distance_min": 0.8,
     "goal_distance_max": 1.4,
     "goal_theta_min": 0.80 * math.pi,
@@ -165,8 +135,8 @@ RECOVERY_SCENARIO_CONFIG = {
     "front_cap_x": 1.12,
 }
 
-SIM_LIDAR_MAX_RANGE = 12.0
-SIM_LIDAR_POLICY_DIM = 72
+SIM_LIDAR_MAX_RANGE = POLICY_IO.max_lidar_range_m
+SIM_LIDAR_POLICY_DIM = POLICY_IO.lidar_dim
 
 
 def append_curriculum_trace(payload: dict) -> None:
@@ -740,7 +710,7 @@ def _compute_raycaster_distance(env: ManagerBasedRLEnv, sensor_cfg: SceneEntityC
 
 # =============================================================================
 # [架构师修复] 兼容性补丁：复活旧函数名
-# 作用：防止 reward_navigation_sota 等旧代码报错
+# 作用：兼容历史深度观测调用方
 # =============================================================================
 
 def _get_corrected_depth(env: ManagerBasedRLEnv, sensor_cfg: SceneEntityCfg) -> torch.Tensor:
@@ -791,23 +761,6 @@ def _sanitize_scan_tensor(scan: torch.Tensor, max_range: float = SIM_LIDAR_MAX_R
     """统一清洗深度扫描数据，确保训练和部署使用同一量纲边界。"""
     scan = torch.nan_to_num(scan, posinf=max_range, neginf=0.0)
     return torch.clamp(scan, min=0.0, max=max_range)
-
-
-def _min_pool_resample_torch(scan: torch.Tensor, target_dim: int) -> torch.Tensor:
-    """按等角度分桶做最小池化，避免 180→72 时直接截断尾部。"""
-    batch_size, input_len = scan.shape
-    edges = torch.round(torch.linspace(0, input_len, target_dim + 1, device=scan.device)).to(torch.long)
-    edges[0] = 0
-    edges[-1] = input_len
-    pooled = []
-    for index in range(target_dim):
-        start = int(edges[index].item())
-        end = int(edges[index + 1].item())
-        if end <= start:
-            start = min(start, input_len - 1)
-            end = min(start + 1, input_len)
-        pooled.append(torch.min(scan[:, start:end], dim=1).values)
-    return torch.stack(pooled, dim=1).reshape(batch_size, target_dim)
 
 
 def _get_forward_sector_scan(env: ManagerBasedRLEnv) -> torch.Tensor:
@@ -1373,114 +1326,8 @@ def reward_contextual_reverse_escape(
 # 3. 奖励函数 (包含 Goal Fixing 和 NaN 清洗)
 # =============================================================================
 
-def reward_navigation_sota(env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg, sensor_cfg: SceneEntityCfg, command_name: str) -> torch.Tensor:
-    """
-    SOTA风格导航奖励函数
-
-    开发基准: Isaac Sim 4.5 + Ubuntu 20.04
-    官方文档: https://isaac-sim.github.io/IsaacLab/main/reference/api/isaaclab/mdp/rewards.html
-    参考示例: isaaclab/exts/omni_isaac_lab_tasks/omni/isaac/lab/tasks/locomotion/velocity/rewards.py:120
-
-    奖励项组成:
-        1. 进度奖励: forward_vel * cos(angle_error) - 鼓励向目标前进
-        2. 极速奖励: 速度>0.25且朝向正确时给予 - 鼓励快速前进
-        3. 倒车惩罚: 惩罚倒车行为
-        4. 避障惩罚: 基于LiDAR距离的指数惩罚
-
-    设计依据:
-        - 进度奖励: 势能差奖励的简化版本，避免过度优化
-        - 极速奖励: 鼓励机器人使用接近max_vel_x的速度（0.25 vs 0.3）
-        - 避障阈值: 0.55m（约2.7倍robot_radius），符合ROS安全距离
-
-    Args:
-        env: 管理器基于RL环境
-        asset_cfg: 机器人实体配置
-        sensor_cfg: LiDAR传感器配置
-        command_name: 目标命令名称
-
-    Returns:
-        torch.Tensor: 形状为[num_envs]的奖励张量，范围已裁剪到[-10, 10]
-
-    历史修改:
-        - 2024-01-20: 降低平滑度惩罚权重（commit 123abc）
-        - 2024-01-22: 添加极速奖励项（commit 456def）
-    """
-    robot = env.scene[asset_cfg.name]
-    target_pos_w = env.command_manager.get_command(command_name)[:, :3]
-
-    # 基础数据清洗
-    forward_vel = torch.nan_to_num(robot.data.root_lin_vel_b[:, 0], nan=0.0, posinf=0.0, neginf=0.0)
-    # ✅ [V3.0] 恢复ang_vel惩罚（之前注释掉导致转圈问题）
-    ang_vel = torch.nan_to_num(robot.data.root_ang_vel_b[:, 2], nan=0.0, posinf=0.0, neginf=0.0)
-
-    forward_vel = torch.clamp(forward_vel, -10.0, 10.0)
-    
-    robot_pos = torch.nan_to_num(robot.data.root_pos_w, nan=0.0, posinf=0.0, neginf=0.0)
-    
-    # [架构师修复] 严格 2D 计算
-    delta_pos_w = target_pos_w[:, :2] - robot_pos[:, :2]
-    
-    target_angle = torch.atan2(delta_pos_w[:, 1], delta_pos_w[:, 0])
-    _, _, robot_yaw = euler_xyz_from_quat(robot.data.root_quat_w)
-    robot_yaw = torch.nan_to_num(robot_yaw, nan=0.0, posinf=0.0, neginf=0.0)
-    angle_error = wrap_to_pi(target_angle - robot_yaw)
-    
-    # [1] 进度奖励
-    reward_progress = REWARD_CONFIG["progress_weight"] * forward_vel * torch.cos(angle_error)
-
-    # [2] 极速奖励
-    is_facing_target = torch.cos(angle_error) > REWARD_CONFIG["facing_threshold"]
-    reward_high_speed = (
-        (forward_vel > REWARD_CONFIG["high_speed_threshold"]).float() *
-        is_facing_target.float() *
-        REWARD_CONFIG["high_speed_reward"]
-    )
-
-    # [3] 倒车惩罚
-    reward_backward = -REWARD_CONFIG["backward_penalty"] * torch.abs(
-        torch.min(forward_vel, torch.zeros_like(forward_vel))
-    )
-
-    # [4] 避障惩罚
-    # [兼容] headless 模式下传感器不存在，跳过避障惩罚
-    if sensor_cfg is not None:
-        depth_radial = _get_corrected_depth(env, sensor_cfg)
-        min_dist = torch.min(depth_radial, dim=-1)[0]
-        safe_dist = REWARD_CONFIG["safe_distance"]
-        reward_collision = torch.zeros_like(min_dist)
-        mask_danger = min_dist < safe_dist
-        reward_collision[mask_danger] = -REWARD_CONFIG["collision_penalty"] * torch.exp(
-            REWARD_CONFIG["collision_decay"] * (safe_dist - min_dist[mask_danger])
-        )
-    else:
-        # headless 模式：没有传感器数据，使用零避障惩罚
-        reward_collision = torch.zeros(forward_vel.shape, device=env.device)
-
-    # [5] 动作平滑 (移除，改为单独项并降低权重)
-    # reward_rot = -0.05 * torch.abs(ang_vel)**2
-
-    # ✅ [V3.0] 角速度惩罚（防止转圈）
-    reward_angular = -REWARD_CONFIG["angular_penalty"] * torch.abs(ang_vel)
-
-    # ✅ [V3.0] 停车诱导逻辑（势能井）
-    # 只有同时满足 dist<0.25 AND vel<0.1 才给100分
-    is_at_goal = torch.norm(delta_pos_w, p=2, dim=-1) < REWARD_CONFIG["stop_dist_thresh"]
-    is_stopped = torch.abs(forward_vel) < REWARD_CONFIG["stop_vel_thresh"]
-    reward_terminal = torch.where(
-        is_at_goal & is_stopped,
-        torch.tensor(REWARD_CONFIG["terminal_reward"], device=env.device),
-        torch.tensor(0.0, device=env.device)
-    )
-
-    total_reward = (reward_progress + reward_high_speed + reward_backward +
-                   reward_collision + reward_angular + reward_terminal)
-    return torch.clamp(
-        torch.nan_to_num(total_reward, nan=0.0, posinf=0.0, neginf=0.0),
-        REWARD_CONFIG["reward_clip_min"],
-        REWARD_CONFIG["reward_clip_max"]
-    )
-
-# [架构师重构] 基于势能差的引导奖励
+# 训练只注册 DashgoRewardsCfg 中的分项。旧版单体奖励依赖已移除的参数，
+# 不能用于当前环境；历史公式可在旧版本中查询。
 def reward_distance_tracking_potential(
     env: ManagerBasedRLEnv,
     command_name: str,
@@ -1551,22 +1398,16 @@ def log_linear_velocity(env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg) -> to
 
 # 稀疏到达奖励
 def reward_near_goal(env: ManagerBasedRLEnv, command_name: str, threshold: float, asset_cfg: SceneEntityCfg) -> torch.Tensor:
-    target_pos_w = _get_command_target_pos_w(env, command_name)[:, :2]
-    robot_pos = torch.nan_to_num(env.scene[asset_cfg.name].data.root_pos_w[:, :2], nan=0.0, posinf=0.0, neginf=0.0)
-    dist = torch.norm(target_pos_w - robot_pos, dim=-1)
-    speed = torch.abs(torch.nan_to_num(env.scene[asset_cfg.name].data.root_lin_vel_b[:, 0], nan=0.0, posinf=0.0, neginf=0.0))
-    stopped = speed < REWARD_CONFIG["goal_stop_velocity"]
-    return ((dist < threshold) & stopped).float()
+    return check_reach_goal(env, command_name, threshold, asset_cfg).float()
+
 
 def penalty_collision_force(env: ManagerBasedRLEnv, sensor_cfg: SceneEntityCfg, threshold: float) -> torch.Tensor:
     sensor: ContactSensor = env.scene[sensor_cfg.name]
     net_forces = torch.norm(sensor.data.net_forces_w, dim=-1)
     if net_forces.dim() > 1: net_forces = torch.max(net_forces, dim=-1)[0]
     net_forces = torch.nan_to_num(net_forces, nan=0.0, posinf=0.0, neginf=0.0)
-    is_startup = env.episode_length_buf < 50
-    penalty = (net_forces > threshold).float()
-    penalty[is_startup] = 0.0
-    return penalty
+    return collision_indicator(net_forces, env.episode_length_buf, threshold)
+
 
 def penalty_out_of_bounds(env: ManagerBasedRLEnv, threshold: float, asset_cfg: SceneEntityCfg) -> torch.Tensor:
     robot = env.scene[asset_cfg.name]
@@ -1611,10 +1452,10 @@ def check_collision_simple(
 
 def check_reach_goal(env: ManagerBasedRLEnv, command_name: str, threshold: float, asset_cfg: SceneEntityCfg) -> torch.Tensor:
     target_pos_w = _get_command_target_pos_w(env, command_name)[:, :2]
-    robot_pos = torch.nan_to_num(env.scene[asset_cfg.name].data.root_pos_w[:, :2], nan=0.0, posinf=0.0, neginf=0.0)
-    dist = torch.norm(target_pos_w - robot_pos, dim=-1)
-    speed = torch.abs(torch.nan_to_num(env.scene[asset_cfg.name].data.root_lin_vel_b[:, 0], nan=0.0, posinf=0.0, neginf=0.0))
-    return (dist < threshold) & (speed < REWARD_CONFIG["goal_stop_velocity"])
+    data = env.scene[asset_cfg.name].data
+    distance = torch.norm(target_pos_w - data.root_pos_w[:, :2], dim=-1)
+    return reached_goal(distance, data.root_lin_vel_b[:, 0], threshold)
+
 
 def check_time_out(env: ManagerBasedRLEnv) -> torch.Tensor:
     return (env.episode_length_buf >= env.max_episode_length)
@@ -1838,7 +1679,7 @@ class DashgoCommandsCfg:
 class DashgoObservationsCfg:
     @configclass
     class PolicyCfg(ObservationGroupCfg):
-        history_length = 3
+        history_length = POLICY_IO.lidar_history
 
         # [架构师警告 2026-01-27] ⚠️ lidar 必须保持在第一位！
         # 原因：GeoNavPolicy依赖lidar在最前面进行数据切片
@@ -1862,6 +1703,7 @@ class DashgoObservationsCfg:
         )
         lin_vel_x = ObservationTermCfg(func=obs_forward_velocity, params={"asset_cfg": SceneEntityCfg("robot")})
         yaw_rate = ObservationTermCfg(func=obs_yaw_rate, params={"asset_cfg": SceneEntityCfg("robot")})
+        # ActionManager 缓存上一帧无量纲提议，速度投影只影响底盘指令。
         last_action = ObservationTermCfg(func=mdp.last_action)
 
         # [优化] 开启观测噪声，增强Sim2Real泛化能力（架构师建议，2026-01-24）
@@ -2196,25 +2038,12 @@ class DashgoSceneV2Cfg(InteractiveSceneCfg):
 
 @configclass
 class DashgoRewardsCfg:
-    """
-    [v5.0 Ultimate] 混合奖励架构：Sparse主导 + Dense辅助 + 强约束
+    """每个非零项按原始值 × 权重 × 控制周期累加，使用 inspect_reward_scale.py 检查尺度。"""
 
-    设计理念：
-        - reach_goal 2000.0：绝对主导，确保"到达终点"是全局最优解
-        - shaping_distance 0.75+tanh：黄金平衡，提供方向感但防止刷分
-        - Dense奖励组：解决初期迷茫，提高学习效率
-        - action_smoothness -0.01：抑制高频抖动，治愈Noise 17.0
-        - collision -50.0+10.0阈值：痛感教育，确立安全边界
-    """
-
-    # [主导] 终点大奖：100分（V3.0降低权重，防止reward hacking）
-    # ✅ [V3.0] 2000.0 → 100.0，避免过度主导
-    # ✅ [V5.1修复 2026-01-30] threshold 0.25m → 1.0m，修复阈值错位问题
-    # 原因：终止阈值=1.0m，奖励阈值=0.25m，导致机器人触发终止时还没拿到奖励
-    # 解决：统一为1.0m，确保先拿钱后重置
+    # 终点与终止共用严格的距离和纵向速度判据。
     reach_goal = RewardTermCfg(
         func=reward_near_goal,
-        weight=80.0,
+        weight=REWARD_WEIGHTS["reach_goal"],
         params={
             "command_name": "target_pose",
             "threshold": REWARD_CONFIG["goal_reward_threshold"],
@@ -2222,14 +2051,10 @@ class DashgoRewardsCfg:
         }
     )
 
-    # [架构师紧急修复 2026-01-27] 修复"指南针"：标准负距离奖励
-    # 问题：shaping_distance=0.0000（tanh函数失效），机器人没有方向感
-    # 解决：使用本地log_distance_to_goal函数（欧几里得距离，负号=距离越小奖励越大）
-    # 数学原理：reward = -distance，距离从5m→1m，奖励从-5→-1（单调递增）
-    # 注意：使用本地函数而非mdp.rewards.position_command_error（API不存在于Isaac Sim 4.5）
+    # 航点欧氏距离乘负权重。
     shaping_distance = RewardTermCfg(
-        func=log_distance_to_goal,  # ✅ 使用本地已定义函数（line 745）
-        weight=-0.5,
+        func=log_distance_to_goal,
+        weight=REWARD_WEIGHTS["shaping_distance"],
         params={
             "command_name": "target_pose",
             "asset_cfg": SceneEntityCfg("robot"),
@@ -2239,30 +2064,30 @@ class DashgoRewardsCfg:
 
     progress_velocity = RewardTermCfg(
         func=reward_distance_tracking_potential,
-        weight=2.5,
+        weight=REWARD_WEIGHTS["progress_velocity"],
         params={"command_name": "target_pose", "asset_cfg": SceneEntityCfg("robot"), "target_kind": "waypoint"},
     )
 
     target_speed = RewardTermCfg(
         func=reward_target_speed,
-        weight=0.3,
+        weight=REWARD_WEIGHTS["target_speed"],
         params={"command_name": "target_pose", "asset_cfg": SceneEntityCfg("robot"), "target_kind": "waypoint"},
     )
     facing_goal = RewardTermCfg(
         func=reward_facing_target,
-        weight=0.05,
+        weight=REWARD_WEIGHTS["facing_goal"],
         params={"command_name": "target_pose", "asset_cfg": SceneEntityCfg("robot"), "target_kind": "waypoint"}
     )
 
     obstacle_proximity = RewardTermCfg(
         func=penalty_obstacle_proximity,
-        weight=-4.0,
+        weight=REWARD_WEIGHTS["obstacle_proximity"],
         params={"threshold": REWARD_CONFIG["obstacle_penalty_threshold"]},
     )
 
     progress_stall = RewardTermCfg(
         func=penalty_progress_stall,
-        weight=-REWARD_CONFIG["progress_stall_term_weight"],
+        weight=REWARD_WEIGHTS["progress_stall"],
         params={
             "command_name": "target_pose",
             "asset_cfg": SceneEntityCfg("robot"),
@@ -2272,7 +2097,7 @@ class DashgoRewardsCfg:
 
     orbit_penalty = RewardTermCfg(
         func=penalty_orbiting,
-        weight=-REWARD_CONFIG["orbit_term_weight"],
+        weight=REWARD_WEIGHTS["orbit_penalty"],
         params={
             "command_name": "target_pose",
             "asset_cfg": SceneEntityCfg("robot"),
@@ -2287,7 +2112,7 @@ class DashgoRewardsCfg:
 
     reverse_escape = RewardTermCfg(
         func=reward_contextual_reverse_escape,
-        weight=REWARD_CONFIG["reverse_escape_term_weight"],
+        weight=REWARD_WEIGHTS["reverse_escape"],
         params={
             "command_name": "target_pose",
             "asset_cfg": SceneEntityCfg("robot"),
@@ -2298,71 +2123,47 @@ class DashgoRewardsCfg:
         },
     )
 
-    # [兼容] 保留velodyne_style_reward（正常模式下）
-    # [修复 2026-01-27] 注释掉：场景中没有 'lidar_sensor' 实体，导致环境创建失败
-    # 现在改用基于物理接触的避障（undesired_contacts）+ 势能引导（distance_tracking）
-    # if not is_headless_mode():
-    #     velodyne_style_reward = RewardTermCfg(
-    #         func=reward_navigation_sota,
-    #         weight=1.0,
-    #         params={
-    #             "asset_cfg": SceneEntityCfg("robot"),
-    #             "sensor_cfg": SceneEntityCfg("lidar_sensor"),  # ← 实体不存在，已弃用
-    #             "command_name": "target_pose"
-    #         }
-    #     )
-
-    # [约束] 动作平滑：0.01
-    # 作用：抑制高频抖动，治愈Noise 17.0
+    # 原始值为连续两次提议动作之差的负平方和。
     action_smoothness = RewardTermCfg(
         func=reward_action_smoothness,
-        weight=0.02,
+        weight=REWARD_WEIGHTS["action_smoothness"],
     )
 
-    # [约束] 猛烈碰撞惩罚：-500.0（绝对禁止）
-    # ✅ [V3.0] -200.0 → -500.0，死刑级惩罚
-    # 作用：撞击直接重置前的负反馈（虽然 Termination 会处理，但额外扣分加强记忆）
+    # 瞬时力惩罚与持续接触终止分别设有启动宽限期。
     collision = RewardTermCfg(
         func=penalty_collision_force,
-        weight=-150.0,
+        weight=REWARD_WEIGHTS["collision"],
         params={
             "sensor_cfg": SceneEntityCfg("contact_forces_base"),
-            "threshold": 120.0,
+            "threshold": REWARD_CONFIG["collision_threshold"],
         }
     )
 
-    # [融合方案: Architect激进策略] 强化物理避障防线
-    # 阈值1.0N过滤空气摩擦噪声，权重-2.0严厉惩罚撞墙
-    # 信任PhysX引擎的接触力检测（比视觉更可靠）
     undesired_contacts = RewardTermCfg(
         func=penalty_undesired_contacts,
-        weight=-2.0,
+        weight=REWARD_WEIGHTS["undesired_contacts"],
         params={
             "sensor_cfg": SceneEntityCfg("contact_forces_base"),
-            "threshold": 5.0,
+            "threshold": REWARD_CONFIG["undesired_contacts_threshold"],
         }
     )
 
-    # [融合方案: Assistant优化] 扩大安全距离，更符合Sim2Real需求
-    # 0.25m对于半径0.2m的机器人来说就是贴脸，0.5m是合理的安全余量
     unsafe_speed_penalty = RewardTermCfg(
         func=penalty_unsafe_speed,
-        weight=-4.0,
+        weight=REWARD_WEIGHTS["unsafe_speed_penalty"],
         params={
             "asset_cfg": SceneEntityCfg("robot"),
-            "min_dist_threshold": 0.6,
+            "min_dist_threshold": REWARD_CONFIG["unsafe_speed_threshold"],
         }
     )
 
-    # [融合方案: Architect激进策略 + Assistant战术优化]
-    # 激活生存压力：-0.1/步，逼迫机器人动起来
-    # 总步数500步→扣50分，相比+2000的大奖微不足道，但足以阻止原地发呆
-    alive_penalty = RewardTermCfg(func=reward_alive, weight=-0.02)
+    # 每控制步返回 1，乘负权重和控制周期得到时间成本。
+    alive_penalty = RewardTermCfg(func=reward_alive, weight=REWARD_WEIGHTS["alive_penalty"])
 
-    # [融合方案: Assistant优化] 日志项不参与训练，但设为1.0方便TensorBoard观察
+    # 零权重项在 RewardManager 中跳过，不能视作原始量的日志。
     log_distance = RewardTermCfg(
         func=log_distance_to_goal,
-        weight=0.0,
+        weight=REWARD_WEIGHTS["log_distance"],
         params={
             "command_name": "target_pose",
             "asset_cfg": SceneEntityCfg("robot")
@@ -2371,27 +2172,25 @@ class DashgoRewardsCfg:
 
     log_velocity = RewardTermCfg(
         func=log_linear_velocity,
-        weight=0.0,
+        weight=REWARD_WEIGHTS["log_velocity"],
         params={"asset_cfg": SceneEntityCfg("robot")}
     )
 
     out_of_bounds = RewardTermCfg(
         func=penalty_out_of_bounds,
-        weight=-200.0,
-        params={"threshold": 8.0, "asset_cfg": SceneEntityCfg("robot")}
+        weight=REWARD_WEIGHTS["out_of_bounds"],
+        params={"threshold": REWARD_CONFIG["out_of_bounds_threshold"], "asset_cfg": SceneEntityCfg("robot")}
     )
 
 @configclass
 class DashgoTerminationsCfg:
     time_out = TerminationTermCfg(func=check_time_out, time_out=True)
 
-    # [融合方案: Architect+Assistant共识] 放宽通关判定，先让它容易赢建立信心
-    # 逻辑：由宽入窄。训练初期0.5m太严，1.0m更符合局部导航实际需求
     reach_goal = TerminationTermCfg(
         func=check_reach_goal,
         params={
             "command_name": "target_pose",
-            "threshold": REWARD_CONFIG["goal_termination_threshold"],
+            "threshold": REWARD_CONFIG["goal_reward_threshold"],
             "asset_cfg": SceneEntityCfg("robot")
         }
     )
@@ -2400,12 +2199,12 @@ class DashgoTerminationsCfg:
         func=check_collision_simple,
         params={
             "sensor_cfg_base": SceneEntityCfg("contact_forces_base"),
-            "threshold": 120.0,
-            "sustained_frames": 3,
-            "grace_steps": 20,
+            "threshold": REWARD_CONFIG["collision_threshold"],
+            "sustained_frames": REWARD_CONFIG["collision_sustained_frames"],
+            "grace_steps": REWARD_CONFIG["collision_termination_grace_steps"],
         },
     )
-    out_of_bounds = TerminationTermCfg(func=check_out_of_bounds, params={"threshold": 8.0, "asset_cfg": SceneEntityCfg("robot")})
+    out_of_bounds = TerminationTermCfg(func=check_out_of_bounds, params={"threshold": REWARD_CONFIG["out_of_bounds_threshold"], "asset_cfg": SceneEntityCfg("robot")})
     base_height = TerminationTermCfg(func=check_base_height_bad, params={"min_height": -0.50, "max_height": 1.0, "asset_cfg": SceneEntityCfg("robot")})
     bad_velocity = TerminationTermCfg(func=check_velocity_explosion, params={"threshold": 50.0, "asset_cfg": SceneEntityCfg("robot")})
 
@@ -2458,11 +2257,11 @@ class DashgoCurriculumCfg:
 
 @configclass
 class DashgoNavEnvV2Cfg(ManagerBasedRLEnvCfg):
-    decimation = 3
-    episode_length_s = 90.0  # ✅ [架构师修正 2026-01-24] 课程学习：从 60s 增加到 90s（1350步），给机器人更多时间绕过障碍物
+    decimation = CONTROL_DECIMATION
+    episode_length_s = EPISODE_LENGTH_S
     scene = DashgoSceneV2Cfg(num_envs=16, env_spacing=15.0)
     sim = sim_utils.SimulationCfg(
-        dt=1 / 60,
+        dt=PHYSICS_DT,
         render_interval=6,
         render=RenderCfg(
             antialiasing_mode="DLAA",

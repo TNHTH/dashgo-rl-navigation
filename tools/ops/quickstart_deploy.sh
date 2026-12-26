@@ -52,17 +52,17 @@ export_model() {
         exit 1
     fi
 
-    # 运行导出脚本
-    "$HOME/IsaacLab/isaaclab.sh" -p "$EXPORT_SCRIPT"
-
-    # 验证导出
-    if [ -f "$ROS1_PACKAGE/models/policy_torchscript.pt" ]; then
-        size=$(du -h "$ROS1_PACKAGE/models/policy_torchscript.pt" | cut -f1)
-        print_info "✅ 模型导出成功！大小: $size"
-    else
-        print_error "模型导出失败"
+    # 创建全新的目录，避免将包内或上次导出的旧模型误认成本次输出。
+    local exports="$PROJECT_ROOT/.artifacts/autopilot/exports"
+    mkdir -p "$exports"
+    candidate_dir=$(mktemp -d "$exports/quickstart.XXXXXXXX")
+    "$HOME/IsaacLab/isaaclab.sh" -p "$EXPORT_SCRIPT" --output-dir "$candidate_dir"
+    if [ ! -s "$candidate_dir/policy_torchscript.pt" ] ||
+       [ ! -s "$candidate_dir/policy_torchscript.manifest.json" ]; then
+        print_error "本次导出没有产生完整模型和清单"
         exit 1
     fi
+    print_info "候选目录 $candidate_dir，尚未部署。请按 README 进行部署预检。"
 }
 
 # 步骤2: 编译ROS工作空间
@@ -166,6 +166,13 @@ main() {
         all)
             print_info "执行完整流程..."
             export_model
+            if ! cmp -s "$candidate_dir/policy_torchscript.pt" "$ROS1_PACKAGE/models/policy_torchscript.pt"; then
+                print_error "本次候选尚未提升。停止自动构建，避免测试旧模型。"
+                exit 1
+            fi
+            python3 "$PROJECT_ROOT/tools/diagnostics/deploy_model.py" --promote --dry-run \
+                --source-model "$ROS1_PACKAGE/models/policy_torchscript.pt" \
+                --source-manifest "$ROS1_PACKAGE/models/policy_torchscript.manifest.json"
             build_workspace
             test_gazebo
             ;;
@@ -177,7 +184,7 @@ main() {
             echo "  $0 build   - 编译ROS工作空间"
             echo "  $0 test    - Gazebo测试说明"
             echo "  $0 deploy  - 部署到Jetson"
-            echo "  $0 all     - 执行完整流程"
+            echo "  $0 all     - 候选与已部署模型相同且预检通过时才继续构建"
             echo ""
             echo "环境变量:"
             echo "  JETSON_IP - Jetson IP地址 (默认: jetson@dashgo)"

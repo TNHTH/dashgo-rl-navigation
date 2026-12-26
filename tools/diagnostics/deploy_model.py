@@ -19,14 +19,12 @@ for candidate in (PROJECT_ROOT, SRC_ROOT):
 from autopilot.io_utils import ensure_dir, read_json, write_json
 from dashgo_rl.project_paths import ROS1_PACKAGE_ROOT, ROS2_PACKAGE_ROOT, ROS2_WS_ROOT
 
-EXPECTED_OBS_TERM_ORDER = [
-    "lidar_history",
-    "waypoint_vector_history",
-    "goal_vector_history",
-    "lin_vel_x_history",
-    "yaw_rate_history",
-    "last_action_history",
-]
+os.sys.path.insert(0, str(ROS2_PACKAGE_ROOT))
+from dashgo_rl_ros2.model_contract import (
+    OBS_TERM_ORDER as EXPECTED_OBS_TERM_ORDER,
+    load_verified_policy,
+    manifest_errors,
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -91,32 +89,7 @@ def load_manifest(path: Path) -> dict[str, Any]:
 
 
 def validate_manifest(source_model: Path, manifest: dict[str, Any], *, allow_trace: bool) -> list[str]:
-    errors: list[str] = []
-    if manifest.get("action_semantics") != "bounded_tanh_gaussian":
-        errors.append("manifest.action_semantics 必须为 bounded_tanh_gaussian")
-    if int(manifest.get("obs_dim", -1)) != 246:
-        errors.append("manifest.obs_dim 必须为 246")
-    if manifest.get("obs_term_order") != EXPECTED_OBS_TERM_ORDER:
-        errors.append("manifest.obs_term_order 与当前部署合同不一致")
-    export_mode = str(manifest.get("export_mode") or "")
-    if export_mode != "script" and not allow_trace:
-        errors.append("manifest.export_mode 必须为 script，trace 只允许 staging")
-
-    torchscript_entries = manifest.get("torchscript") or []
-    if not isinstance(torchscript_entries, list) or not torchscript_entries:
-        errors.append("manifest.torchscript 不能为空")
-    else:
-        source_sha = file_sha256(source_model)
-        matched = False
-        for entry in torchscript_entries:
-            if not isinstance(entry, dict):
-                continue
-            if entry.get("sha256") == source_sha:
-                matched = True
-                break
-        if not matched:
-            errors.append("source model sha256 未在 manifest.torchscript 中找到匹配项")
-    return errors
+    return manifest_errors(manifest, file_sha256(source_model), allow_trace=allow_trace)
 
 
 def snapshot_targets(snapshot_root: Path, target_models: list[Path]) -> list[dict[str, Any]]:
@@ -213,7 +186,15 @@ def stage_or_promote(args: argparse.Namespace) -> dict[str, Any]:
     if not args.dry_run:
         candidate_model, candidate_manifest = copy_candidate(source_model, source_manifest, candidate_root)
 
-    candidate_sha = file_sha256(source_model)
+    # 只部署已经归档且通过检查的那份副本。dry-run 同样执行正式提升的预检。
+    checked_model = source_model if args.dry_run else candidate_model
+    checked_manifest = source_manifest if args.dry_run else candidate_manifest
+    candidate_sha = file_sha256(checked_model)
+    if load_manifest(checked_manifest) != manifest or manifest_errors(manifest, candidate_sha, allow_trace=args.stage_only):
+        raise ValueError("候选制品在归档过程中发生变化，请重新核查模型和清单")
+    if args.promote:
+        load_verified_policy(checked_model, device="cpu", manifest_path=checked_manifest)
+
     payload: dict[str, Any] = {
         "deployment_id": deployment_id,
         "created_at": datetime.now().astimezone().isoformat(),
@@ -225,7 +206,7 @@ def stage_or_promote(args: argparse.Namespace) -> dict[str, Any]:
         "source_model": str(source_model),
         "source_manifest": str(source_manifest),
         "source_model_sha256": candidate_sha,
-        "source_manifest_sha256": file_sha256(source_manifest),
+        "source_manifest_sha256": file_sha256(checked_manifest),
         "validation": {
             "obs_dim": manifest.get("obs_dim"),
             "obs_term_order": manifest.get("obs_term_order"),
@@ -247,7 +228,7 @@ def stage_or_promote(args: argparse.Namespace) -> dict[str, Any]:
         deployed_manifest_text = json.dumps(deployed_manifest, ensure_ascii=False, indent=2) + "\n"
         for target_model in target_models:
             target_model.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source_model, target_model)
+            shutil.copy2(candidate_model, target_model)
             manifest_path = manifest_path_for_model(target_model)
             manifest_path.write_text(deployed_manifest_text, encoding="utf-8")
         after_entries = snapshot_targets(after_root, target_models)

@@ -101,3 +101,24 @@ def test_resolve_runtime_paths_uses_dry_run_suffix_for_dry_run(tmp_path: Path) -
 def test_parse_env_assignments_accepts_multiple_items() -> None:
     payload = regression.parse_env_assignments(["FOO=bar", "BAR=baz=qux"])
     assert payload == {"FOO": "bar", "BAR": "baz=qux"}
+
+
+def test_export_failure_does_not_stage_an_older_candidate(monkeypatch, tmp_path):
+    root = tmp_path / "artifacts/exported_torchscript_seed1"
+    root.mkdir(parents=True)
+    (root / "policy_torchscript.pt").write_bytes(b"previous")
+    (root / "policy_torchscript.manifest.json").write_text("{}")
+    calls = []
+
+    def failed_export(command, **kwargs):
+        calls.append(command)
+        return {"returncode": 1}
+
+    monkeypatch.setattr(regression, "run_logged_command", failed_export)
+    result = regression.export_and_stage(
+        project_root=tmp_path, isaac_python=tmp_path / "python", checkpoint=tmp_path / "ckpt",
+        run_root=tmp_path, run_name="synthetic", seed=1, dry_run=False,
+    )
+    assert len(calls) == 1 and "--checkpoint" in calls[0]
+    assert result["export"]["returncode"] == 1
+    assert result["stage"] is None and result["stage_payload"] is None

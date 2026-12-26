@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import time
 import traceback
 from collections import deque
 from typing import Optional
@@ -11,6 +12,7 @@ from ament_index_python.packages import get_package_share_directory
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
 from geometry_msgs.msg import PoseStamped, Twist
 from nav_msgs.msg import Odometry, Path
+from rclpy.clock import Clock, ClockType
 from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
@@ -30,7 +32,9 @@ from .controller_core import (
     should_hold_for_plan,
     should_trigger_recovery,
 )
-from .safety_filter import DynamicsSafetyFilter
+from .model_contract import load_verified_policy
+from .safety_filter import DynamicsSafetyFilter, checked_scan, sector_min
+from .sensor_watchdog import SensorWatchdog
 
 try:
     import torch
@@ -52,6 +56,8 @@ class GeoNavNode(Node):
             parameters=[
                 ("model_path", default_model_path),
                 ("control_rate", 20.0),
+                ("scan_timeout_sec", 0.20),
+                ("odom_timeout_sec", 0.30),
                 ("max_lin_vel", 0.3),
                 ("max_ang_vel", 1.0),
                 ("max_lin_acc", 1.0),
@@ -107,7 +113,13 @@ class GeoNavNode(Node):
             ],
         )
 
-        self.model_path = str(self.get_parameter("model_path").value)
+        self.model_path = str(self.get_parameter("model_path").value) or default_model_path
+        self.watchdog = SensorWatchdog(
+            float(self.get_parameter("scan_timeout_sec").value),
+            float(self.get_parameter("odom_timeout_sec").value),
+        )
+        self._scan_geometry = None
+        self._policy_scan = None
         self.control_rate = float(self.get_parameter("control_rate").value)
         self.dt = 1.0 / self.control_rate
         self.max_v = float(self.get_parameter("max_lin_vel").value)
@@ -178,7 +190,11 @@ class GeoNavNode(Node):
             slice(79, 80),
             slice(80, 82),
         )
-        self.obs_buffer = ObservationBuffer(self.history_len, self.single_obs_dim, term_slices=self.obs_term_slices)
+        self.obs_buffer = ObservationBuffer(
+            self.history_len, self.single_obs_dim, term_slices=self.obs_term_slices, repeat_first=True
+        )
+        # 策略看上一步提议。加速度限制仍以实际发布的速度为准。
+        self.previous_policy_action = np.zeros(2, dtype=np.float32)
         self.last_action = np.zeros(2, dtype=np.float32)
         self.current_vel = np.zeros(6, dtype=np.float32)
         self.goal_vector = np.zeros(3, dtype=np.float32)
@@ -208,10 +224,10 @@ class GeoNavNode(Node):
         self.progress_history: deque[tuple[float, float]] = deque()
         self.command_history: deque[tuple[float, float]] = deque()
         self._throttle_state: dict[str, float] = {}
-        self.safety_filter = (
-            DynamicsSafetyFilter(robot_radius=0.20, max_accel=self.max_acc_lin, max_ang_accel=self.max_acc_ang)
-            if self.safety_filter_enabled
-            else None
+        if not self.safety_filter_enabled:
+            raise ValueError("控制节点必须启用制动过滤器")
+        self.safety_filter = DynamicsSafetyFilter(
+            robot_radius=0.20, max_accel=self.max_acc_lin, max_ang_accel=self.max_acc_ang
         )
 
         self.tf_buffer = Buffer()
@@ -231,6 +247,8 @@ class GeoNavNode(Node):
         self.load_model()
 
         self.create_timer(self.dt, self.control_loop)
+        # 仿真时间暂停时，ROS 定时器也会停止。额外使用单调时钟检查断流。
+        self.create_timer(self.dt, self._watchdog_tick, clock=Clock(clock_type=ClockType.STEADY_TIME))
 
         self.get_logger().info(
             f"GeoNav ROS2 节点已启动: model={self.model_path}, input_dim={self.total_input_dim}, "
@@ -247,16 +265,12 @@ class GeoNavNode(Node):
             raise FileNotFoundError(f"模型文件不存在: {self.model_path}")
 
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        self.model = torch.jit.load(self.model_path, map_location=self.device)
-        self.model.eval()
-
-        dummy_input = torch.randn(1, self.total_input_dim, device=self.device)
-        try:
-            model_output = self.model(dummy_input)
-        except Exception:
-            model_output = self.model({"policy": dummy_input})
-        output_shape = getattr(model_output, "shape", None)
-        self.get_logger().info(f"模型加载成功: device={self.device}, output_shape={output_shape}")
+        self.model = load_verified_policy(
+            self.model_path, device=self.device, obs_dim=self.total_input_dim, history_len=self.history_len,
+            lidar_dim=self.lidar_dim, max_range=self.max_lidar_range,
+            goal_obs_max_dist=self.goal_obs_max_dist, waypoint_obs_max_dist=self.waypoint_obs_max_dist,
+        )
+        self.get_logger().info(f"模型校验和加载成功: device={self.device}")
 
     def now_sec(self) -> float:
         return self.get_clock().now().nanoseconds / 1e9
@@ -327,16 +341,68 @@ class GeoNavNode(Node):
             self.bridge_last_error_code = payload.get("last_error_code", "")
             self.bridge_last_error_msg = payload.get("last_error_msg", "")
 
+    def _accept_stamp(self, name: str, msg) -> bool:
+        stamp = msg.header.stamp
+        if not 0 <= stamp.nanosec < 1_000_000_000:
+            self._fault_stop(f"INVALID_{name}_STAMP")
+            return False
+        ns = stamp.sec * 1_000_000_000 + stamp.nanosec
+        reason = self.watchdog.observe(name, ns, self.get_clock().now().nanoseconds, time.monotonic_ns())
+        if reason:
+            self._fault_stop(reason)
+            return False
+        return True
+
     def scan_cb(self, msg: LaserScan) -> None:
-        self.latest_scan = msg
+        try:
+            scan, angles = checked_scan(
+                msg.ranges, msg.angle_min, msg.angle_increment, self.max_lidar_range,
+                range_min=msg.range_min, range_max=msg.range_max,
+            )
+            if not np.isfinite(msg.range_max) or not np.isclose(angles[-1], msg.angle_max, atol=1e-5):
+                raise ValueError("雷达量程或角度元数据无效")
+            # 制动保留全部视场。策略只接受按角度递增的正前方 180°。
+            if not sector_min(scan, angles, 0.0, np.pi / 2):
+                raise ValueError("雷达前向视场不足")
+            offsets = (angles + np.pi) % (2 * np.pi) - np.pi
+            front = np.flatnonzero(np.abs(offsets) <= np.pi / 2 + 1e-6)
+            if len(front) < self.lidar_dim:
+                raise ValueError("雷达前向采样不足")
+            policy_scan = scan[front[np.argsort(offsets[front])]]
+        except (ValueError, TypeError, OverflowError):
+            self._fault_stop("INVALID_SCAN")
+            return
+        if self._accept_stamp("SCAN", msg):
+            self.latest_scan = msg
+            self._scan_geometry = scan, angles
+            self._policy_scan = policy_scan
 
     def odom_cb(self, msg: Odometry) -> None:
-        self.current_vel[0] = msg.twist.twist.linear.x
-        self.current_vel[1] = msg.twist.twist.linear.y
-        self.current_vel[2] = msg.twist.twist.linear.z
-        self.current_vel[3] = msg.twist.twist.angular.x
-        self.current_vel[4] = msg.twist.twist.angular.y
-        self.current_vel[5] = msg.twist.twist.angular.z
+        linear, angular = msg.twist.twist.linear, msg.twist.twist.angular
+        vel = np.array([linear.x, linear.y, linear.z, angular.x, angular.y, angular.z], dtype=np.float32)
+        if not np.isfinite(vel).all():
+            self._fault_stop("INVALID_ODOM")
+            return
+        if self._accept_stamp("ODOM", msg):
+            self.current_vel[:] = vel
+
+    def _sensor_block(self) -> str | None:
+        return self.watchdog.blocked(self.get_clock().now().nanoseconds, time.monotonic_ns())
+
+    def _watchdog_tick(self) -> None:
+        if self.mode != "HOLD":
+            reason = self._sensor_block()
+            if reason:
+                self._fault_stop(reason)
+
+    def _fault_stop(self, reason: str) -> None:
+        self.watchdog.invalidate()
+        self.latest_scan = self._scan_geometry = self._policy_scan = None
+        self.last_front_clearance = 0.0
+        if reason == "CLOCK_ROLLBACK":
+            self.latest_plan = self.latest_plan_received_sec = None
+            self.bridge_plan_valid = False
+        self.hold_position(reason)
 
     def goal_cb(self, msg: PoseStamped) -> None:
         self.requested_goal_pose = msg
@@ -346,15 +412,14 @@ class GeoNavNode(Node):
         self.bridge_plan_valid = False
         self.obs_buffer.reset()
         self.last_action[:] = 0.0
+        self.previous_policy_action[:] = 0.0
         self.current_waypoint_index = -1
         self.progress_history.clear()
         self.command_history.clear()
-        self.mode = "HOLD"
-        self.last_status_reason = "WAITING_PLAN"
+        self.hold_position("WAITING_PLAN")
         self.get_logger().info(
             f"收到目标点请求: frame={msg.header.frame_id}, xy=({msg.pose.position.x:.2f}, {msg.pose.position.y:.2f})"
         )
-        self.publish_status()
 
     def plan_cb(self, msg: Path) -> None:
         if not msg.poses:
@@ -363,9 +428,8 @@ class GeoNavNode(Node):
             self.latest_plan_received_sec = None
             self.bridge_plan_valid = False
             self.current_waypoint_index = -1
-            self.last_status_reason = "EMPTY_PLAN"
+            self.hold_position("EMPTY_PLAN")
             self.throttle_log("empty_plan", "warn", "收到空全局路径，正式模式下将保持停车。", 2.0)
-            self.publish_status()
             return
 
         self.latest_plan = msg
@@ -392,6 +456,7 @@ class GeoNavNode(Node):
         self.latest_plan_received_sec = None
         self.current_waypoint_index = -1
         self.last_action[:] = 0.0
+        self.previous_policy_action[:] = 0.0
         self.goal_vector[:] = 0.0
         self.waypoint_vector[:] = 0.0
         self.goal_distance = np.inf
@@ -468,13 +533,6 @@ class GeoNavNode(Node):
     def scale_linear_action(self, action_v: float) -> float:
         return float(action_v * self.max_v if action_v >= 0.0 else action_v * self.max_reverse_speed)
 
-    def compute_front_index(self, scan: LaserScan) -> int:
-        num_points = len(scan.ranges)
-        if num_points == 0 or abs(scan.angle_increment) < 1.0e-6:
-            return num_points // 2
-        raw_index = int(round((0.0 - scan.angle_min) / scan.angle_increment))
-        return raw_index % num_points
-
     def compute_waypoint_lookahead(self) -> float:
         lookahead_distance = compute_velocity_scaled_lookahead(
             self.current_vel[0],
@@ -533,37 +591,13 @@ class GeoNavNode(Node):
         return float(sum(values) / len(values))
 
     def compute_recovery_clearances(self) -> tuple[float, float, float, float]:
-        if self.latest_scan is None:
-            inf = float(self.max_lidar_range)
-            return inf, inf, inf, inf
-
-        scan = np.asarray(self.latest_scan.ranges, dtype=np.float32)
-        scan = np.nan_to_num(scan, nan=self.max_lidar_range, posinf=self.max_lidar_range, neginf=0.0)
-        scan = np.clip(scan, 0.0, self.max_lidar_range)
-        if scan.size == 0:
-            inf = float(self.max_lidar_range)
-            return inf, inf, inf, inf
-
-        angles = float(self.latest_scan.angle_min) + np.arange(scan.size, dtype=np.float32) * float(
-            self.latest_scan.angle_increment
-        )
-
-        def min_clearance(center_angle: float, half_width: float) -> float:
-            wrapped = np.abs((angles - center_angle + np.pi) % (2.0 * np.pi) - np.pi)
-            mask = wrapped <= half_width
-            if not np.any(mask):
-                # 180° 实机视场外的方向按未知处理，禁止把后向空白误判为可倒车空间。
-                return 0.0
-            sector = scan[mask]
-            valid = sector[(sector > 0.05) & (sector < self.max_lidar_range)]
-            if valid.size == 0:
-                return float(self.max_lidar_range)
-            return float(np.min(valid))
-
-        front = min_clearance(0.0, self.recovery_side_sector)
-        rear = min_clearance(np.pi, self.recovery_side_sector)
-        left = min_clearance(np.pi / 2.0, self.recovery_side_sector)
-        right = min_clearance(-np.pi / 2.0, self.recovery_side_sector)
+        if self._scan_geometry is None:
+            return 0.0, 0.0, 0.0, 0.0
+        scan, angles = self._scan_geometry
+        front = sector_min(scan, angles, 0.0, self.recovery_side_sector)
+        rear = sector_min(scan, angles, np.pi, self.recovery_side_sector)
+        left = sector_min(scan, angles, np.pi / 2, self.recovery_side_sector, full=False)
+        right = sector_min(scan, angles, -np.pi / 2, self.recovery_side_sector, full=False)
         self.last_front_clearance = front
         return front, rear, left, right
 
@@ -633,25 +667,39 @@ class GeoNavNode(Node):
             return True
         return False
 
-    def apply_safety_filter(self, cmd_v: float, cmd_w: float, preserve_turn_in_place: bool = False) -> tuple[float, float]:
-        if self.safety_filter is None or self.latest_scan is None:
-            return cmd_v, cmd_w
-        try:
-            return self.safety_filter.filter(
-                cmd_v,
-                cmd_w,
-                np.asarray(self.latest_scan.ranges, dtype=np.float32),
-                angle_min=float(self.latest_scan.angle_min),
-                angle_increment=float(self.latest_scan.angle_increment),
-                max_range=self.max_lidar_range,
-                preserve_turn_in_place=preserve_turn_in_place,
-                min_turn_in_place_w=self.turn_in_place_min_ang_vel,
-            )
-        except Exception as exc:
-            self.throttle_log("safety_filter", "warn", f"安全过滤失败，回退到未过滤命令: {exc}", 2.0)
-            return cmd_v, cmd_w
+    def publish_command(
+        self, cmd_v: float, cmd_w: float, mode: str, reason: str, *, policy_action=None,
+    ) -> None:
+        if mode == "HOLD":
+            cmd_v = cmd_w = 0.0
+            self.recovery_active_until = self.recovery_cooldown_until = 0.0
+            self.progress_history.clear()
+            self.command_history.clear()
+        else:
+            try:
+                if not np.isfinite([cmd_v, cmd_w]).all():
+                    raise ValueError("无效速度指令")
+                cmd_v, cmd_w = self.safety_filter.filter(
+                    cmd_v, cmd_w, self._scan_geometry[0],
+                    angle_min=self.latest_scan.angle_min, angle_increment=self.latest_scan.angle_increment,
+                    max_range=self.max_lidar_range, preserve_turn_in_place=mode == "TURN_IN_PLACE",
+                    min_turn_in_place_w=self.turn_in_place_min_ang_vel,
+                )
+                if not (-self.max_reverse_speed <= cmd_v <= self.max_v and abs(cmd_w) <= self.max_w):
+                    raise ValueError("制动过滤结果无效或超限")
+            except Exception as exc:
+                self._fault_stop("SAFETY_FILTER_ERROR")
+                self.throttle_log("safety_filter", "error", f"制动过滤失败，已停车: {exc}")
+                return
+            # TF、推理或过滤本身可能消耗掉剩余时效。发出任何运动命令前再次检查。
+            blocked = self._sensor_block()
+            if blocked:
+                self._fault_stop(blocked)
+                return
+            if self.strict_mode and self.plan_required and not self.is_plan_current():
+                self.hold_position("WAITING_PLAN")
+                return
 
-    def publish_command(self, cmd_v: float, cmd_w: float, mode: str, reason: str) -> None:
         twist = Twist()
         twist.linear.x = float(cmd_v)
         twist.angular.z = float(cmd_w)
@@ -659,22 +707,37 @@ class GeoNavNode(Node):
         self.mode = mode
         self.last_status_reason = reason
         self.update_last_action_from_cmd(cmd_v, cmd_w)
-        self.record_command(self.now_sec(), cmd_v)
+        if mode == "TRACK" and policy_action is not None:
+            self.previous_policy_action[:] = policy_action
+        else:
+            self.previous_policy_action.fill(0)
+            self.obs_buffer.reset()
+        if mode != "HOLD":
+            self.record_command(self.now_sec(), cmd_v)
         self.publish_status()
 
     def hold_position(self, reason: str) -> None:
         self.publish_command(0.0, 0.0, mode="HOLD", reason=reason)
 
     def control_loop(self) -> None:
+        reason = self._sensor_block()
+        if reason:
+            if reason.startswith("WAITING_"):
+                self.hold_position(reason)
+            else:
+                self._fault_stop(reason)
+            return
+        try:
+            self._control_step()
+        except Exception as exc:
+            self._fault_stop("CONTROL_ERROR")
+            self.throttle_log("control", "error", f"控制计算失败，已停车: {exc}")
+
+    def _control_step(self) -> None:
         if self.model is None:
+            self._fault_stop("MODEL_UNAVAILABLE")
             return
-
         goal_active = self.requested_goal_pose is not None or self.goal_pose is not None
-        if self.latest_scan is None:
-            if goal_active:
-                self.hold_position("WAITING_SCAN")
-            return
-
         if should_hold_for_plan(
             strict_mode=self.strict_mode,
             goal_active=goal_active,
@@ -705,12 +768,8 @@ class GeoNavNode(Node):
 
         if now_sec < self.recovery_active_until:
             reverse_cmd = -self.recovery_reverse_speed if rear_clearance >= self.recovery_rear_safe_dist else 0.0
-            cmd_v, cmd_w = self.apply_safety_filter(
-                reverse_cmd,
-                self.recovery_turn_dir * self.recovery_turn_speed,
-                preserve_turn_in_place=False,
-            )
-            self.publish_command(cmd_v, cmd_w, mode="RECOVERY", reason="RECOVERY_ACTIVE")
+            self.publish_command(reverse_cmd, self.recovery_turn_dir * self.recovery_turn_speed,
+                                 mode="RECOVERY", reason="RECOVERY_ACTIVE")
             return
 
         if should_enter_turn_in_place(
@@ -720,15 +779,14 @@ class GeoNavNode(Node):
             self.recovery_front_blocked_dist,
         ):
             cmd_w = float(np.sign(self.waypoint_heading) * max(self.turn_in_place_min_ang_vel, min(self.max_w, abs(self.waypoint_heading))))
-            cmd_v, cmd_w = self.apply_safety_filter(0.0, cmd_w, preserve_turn_in_place=True)
-            self.publish_command(cmd_v, cmd_w, mode="TURN_IN_PLACE", reason="LARGE_HEADING_ERROR")
+            self.publish_command(0.0, cmd_w, mode="TURN_IN_PLACE", reason="LARGE_HEADING_ERROR")
             return
 
         lidar_data = process_lidar_ranges(
-            self.latest_scan.ranges,
+            self._policy_scan,
             lidar_dim=self.lidar_dim,
             max_range=self.max_lidar_range,
-            front_index=self.compute_front_index(self.latest_scan),
+            front_index=len(self._policy_scan) // 2,
             normalize=True,
         )
 
@@ -739,24 +797,27 @@ class GeoNavNode(Node):
                 self.goal_vector,
                 np.array([self.current_vel[0]], dtype=np.float32),
                 np.array([self.current_vel[5]], dtype=np.float32),
-                self.last_action,
+                self.previous_policy_action,
             ]
         ).astype(np.float32)
 
+        if not np.isfinite(current_obs_vec).all():
+            self._fault_stop("INVALID_OBSERVATION")
+            return
         self.obs_buffer.update(current_obs_vec)
         stacked_obs = self.obs_buffer.stacked()
         input_tensor = torch.from_numpy(stacked_obs).unsqueeze(0).to(self.device)
 
         with torch.no_grad():
-            try:
-                model_output = self.model(input_tensor)
-            except Exception:
-                model_output = self.model({"policy": input_tensor})
-
-        if isinstance(model_output, dict):
-            model_output = next(iter(model_output.values()))
+            model_output = self.model(input_tensor)
+        if (not isinstance(model_output, torch.Tensor) or tuple(model_output.shape) != (1, 2)
+                or not model_output.is_floating_point()):
+            self._fault_stop("INVALID_ACTION")
+            return
         raw_action = model_output.detach().cpu().numpy()[0].astype(np.float32)
-        raw_action = np.nan_to_num(raw_action, nan=0.0, posinf=0.0, neginf=0.0)
+        if not np.isfinite(raw_action).all():
+            self._fault_stop("INVALID_ACTION")
+            return
         self.last_raw_action_clipped = bool(np.max(np.abs(raw_action)) > 1.0 + 1.0e-4)
         if self.last_raw_action_clipped:
             self.throttle_log(
@@ -818,16 +879,11 @@ class GeoNavNode(Node):
         ):
             self.activate_recovery(now_sec, left_clearance, right_clearance)
             reverse_cmd = -self.recovery_reverse_speed if rear_clearance >= self.recovery_rear_safe_dist else 0.0
-            cmd_v, cmd_w = self.apply_safety_filter(
-                reverse_cmd,
-                self.recovery_turn_dir * self.recovery_turn_speed,
-                preserve_turn_in_place=False,
-            )
-            self.publish_command(cmd_v, cmd_w, mode="RECOVERY", reason="RECOVERY_TRIGGERED")
+            self.publish_command(reverse_cmd, self.recovery_turn_dir * self.recovery_turn_speed,
+                                 mode="RECOVERY", reason="RECOVERY_TRIGGERED")
             return
 
-        cmd_v, cmd_w = self.apply_safety_filter(cmd_v, cmd_w, preserve_turn_in_place=False)
-        self.publish_command(cmd_v, cmd_w, mode="TRACK", reason="TRACKING")
+        self.publish_command(cmd_v, cmd_w, mode="TRACK", reason="TRACKING", policy_action=action)
 
 
 def main(args=None) -> None:

@@ -4,7 +4,7 @@
 > **开发基准**: NVIDIA Isaac Sim 4.5 + Ubuntu 20.04 LTS
 > **算法**: PPO (Proximal Policy Optimization)
 > **部署目标**: DashGo D1 实物机器人 + Jetson Nano
-> **状态**: ✅ 训练环境已就绪，v3.1网络架构（梯度爆炸修复）已部署
+> **状态**: ROS 2 离线修复分支。真实权重、Gazebo 和实机仍待验证，先看[候选模型预检](#sim2real部署)。
 
 > **同平台对比基线**：原独立的 `dashgo-navrl`、`dashgo-neupan`、`dashgo-sea-nav` 三个适配仓已无损整合至本仓 [`baselines/`](baselines/README.md)（完整保留原始提交历史与各自协议边界，主项目路径保持不变）。
 
@@ -393,7 +393,7 @@ Linear(128, 64) → Linear(64, 2)
 | 网络大小 | 500K参数 | 300K参数 ✅ |
 | 显存占用 | 150MB | 100MB ✅ |
 | 推理速度 | 50Hz | 80Hz ✅ |
-| Sim2Real对齐 | 需要额外适配 | 完美对齐 ✅ |
+| Sim2Real对齐 | 需要额外适配 | 待实测 |
 
 **详细文档**：[docs/Geo-Distill-V2.2-完整方案说明_2026-01-27.md](docs/Geo-Distill-V2.2-完整方案说明_2026-01-27.md)
 
@@ -401,52 +401,52 @@ Linear(128, 64) → Linear(64, 2)
 
 ## Sim2Real部署
 
-### 部署架构
+### ROS 2 候选导出与部署预检
 
-```
-仿真训练（Isaac Sim）
-    ↓ 模型导出（TorchScript）
-实物部署（DashGo D1 + Jetson Nano）
-```
+本分支的 ROS 2 节点需要 `dashgo_front_180_history_v2`。仓库中的历史清单采用 trace，默认路径没有对应的策略文件。基线算法目录内的权重不适用于本节点。ROS 1 启动脚本没有本节的控制保护。
 
-### 部署步骤
+1. 在匹配的 Isaac Lab 环境中显式指定可信训练 checkpoint 和新的输出目录。导出只生成候选模型及同名清单，不覆盖 ROS 包。
+2. 在支持 TorchScript 的环境运行下列预检。使用 `--promote --dry-run` 会生成部署记录并核验模型，保留原有包内容。单独使用 `--stage-only` 只能归档，不能证明可以部署。
+3. 核对训练来源、实测传感器时序、停止距离、模型对照和仿真结果后再决定是否部署。旧 checkpoint 缺少合同或 normalizer 时不得补填标志绕过校验。摘要只能发现文件不匹配，请仅加载自己信任的模型。
 
-**第一步：模型导出**
 ```bash
+# CHECKPOINT 需指向训练输出的本地文件
+: "${CHECKPOINT:?请指定可信 checkpoint 路径}"
+mkdir -p .artifacts/autopilot/exports
+candidate=$(mktemp -d "$PWD/.artifacts/autopilot/exports/check.XXXXXXXX")
 ~/IsaacLab/isaaclab.sh -p apps/isaac/export_torchscript.py \
-  --checkpoint .artifacts/train/logs/<run>/model_450.pt
+  --checkpoint "$CHECKPOINT" --output-dir "$candidate" &&
+python3 tools/diagnostics/deploy_model.py --promote --dry-run \
+  --source-model "$candidate/policy_torchscript.pt" \
+  --source-manifest "$candidate/policy_torchscript.manifest.json"
 ```
 
-**第二步：构建 ROS1 工作区**
+观测输入共 246 维。按雷达、局部点、全局目标、线速度、角速度和前一策略提议依次拼接，每项内部按时间从早到晚堆叠三帧。重置后首帧重复三次，历史动作置零。加速度限制以实际发布速度为准。控制节点启动时检查清单、文件摘要、输入参数和一次前向输出。部署预检不替代实际策略评估。
+
+### ROS 2 停车回归
+
+- 发布速度前统一检查跟踪、转向和脱困三种模式。未知后向空间不倒车。雷达 0、NaN、负无穷、量程外异常值或前向覆盖不足触发停车。正无穷按 [REP-117](https://www.ros.org/reps/rep-0117.html) 的无回波语义处理。实机需先核对驱动对无回波的真实编码，零值频繁出现可能持续停车。
+- [配置](workspaces/ros2_ws/src/dashgo_rl_ros2/config/dashgo_rl.yaml) 的雷达 0.20 s 和里程计 0.30 s 是初始门限。[LaserScan](https://github.com/ros2/common_interfaces/blob/humble/sensor_msgs/msg/LaserScan.msg) 时间戳取第一束，ROS 消息年龄和单调接收年龄任一到限即拒绝。时钟倒退还需要新路径。传感器或控制故障后必须重新收到两种新帧。
+- 下列离线测试使用模拟发布器、假时钟和 xacro 中的频率及几何参数。进入 Gazebo 验收时应隔离 ROS 域和真实底盘，分别中断两路消息，停止仿真时钟，再分别恢复单路和双路。记录输入时间戳、控制状态及输出速度，检查超限后的首个控制周期输出双零，单路恢复期间始终保持零速。
+- 单线程回调阻塞时，定时器无法抢占推理。恢复执行时会再次检查时效。需要保留独立底盘超时和急停，实测最坏端到端延迟后再评估制动裕量。
+
 ```bash
-cd workspaces/ros1_catkin_ws
-catkin_make
+pkg=workspaces/ros2_ws/src/dashgo_rl_ros2
+PYTHONPATH="src:$pkg" python3 -m pytest -q "$pkg/tests/test_sensor_freshness.py" \
+  "$pkg/tests/test_safety_filter.py" tests/test_navigation_observations.py tests/test_deploy_model.py
+PYTHONPATH=src python3 tools/diagnostics/inspect_reward_scale.py
 ```
 
-**第三步：使用运维脚本打包与部署**
-```bash
-bash tools/ops/quickstart_deploy.sh export
-bash tools/ops/quickstart_deploy.sh build
-bash tools/ops/quickstart_deploy.sh package
-```
-
-**第四步：Jetson 侧启动**
-```bash
-cd ~/ros1_catkin_ws
-source ~/ros1_catkin_ws/devel/setup.bash
-roslaunch dashgo_rl real_control.launch
-```
-
-### 参数对齐验证
+### 待实测的名义参数
 
 **关键参数对齐表**：
 | 参数 | 实物（ROS配置） | 仿真（Isaac Sim） | 对齐精度 |
 |------|---------------|------------------|---------|
-| 轮径 | 0.1264m | 0.0632×2 | ✅ 完美 |
-| 轮距 | 0.342m | 0.342m | ✅ 完美 |
-| 最大线速度 | 0.3 m/s | 0.3 m/s | ✅ 完美 |
-| 最大角速度 | 1.0 rad/s | 1.0 rad/s | ✅ 完美 |
-| LiDAR最大距离 | 12m | 12m | ✅ 完美 |
+| 轮径 | 0.1264m | 0.0632×2 | 待实测 |
+| 轮距 | 0.342m | 0.342m | 待实测 |
+| 最大线速度 | 0.3 m/s | 0.3 m/s | 待实测 |
+| 最大角速度 | 1.0 rad/s | 1.0 rad/s | 待实测 |
+| LiDAR最大距离 | 12m | 12m | 待实测 |
 
 **详细参数**：[docs/dashgo-robot-specifications_2026-01-24.md](docs/dashgo-robot-specifications_2026-01-24.md)
 
